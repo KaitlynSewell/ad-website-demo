@@ -12,7 +12,7 @@
     <link rel="stylesheet" href="styles.css?v=20261104f" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" />
-    <script src="translations.js?v=20261116a"></script>
+    <script src="translations.js?v=20261207a"></script>
     <style>
         .calc-container {
             max-width: 820px;
@@ -434,6 +434,16 @@
         html.dark-mode .ac2-model-pathway select { background: #162238; color: #e8f0fe; border-color: #2a4a7a; }
         html.dark-mode .ac2-model-share-text { color: #a0b8d8; }
         .ac2-model-load.over { color: #c0392b; font-weight: bold; }
+        .ac2-model-size { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #ddd; }
+        .ac2-model-size-title { font-size: 12px; font-weight: bold; }
+        .ac2-model-size-value { font-size: 14px; font-weight: bold; margin-top: 2px; }
+        .ac2-model-load.warn { color: #a05a00; }
+        .ac2-model-size-how { font-size: 11px; color: #555; margin-top: 6px; }
+        .ac2-model-size-how summary { cursor: pointer; }
+        .ac2-model-size-how div { margin: 3px 0 0 12px; }
+        html.dark-mode .ac2-model-size { border-top-color: #2a4a7a; }
+        html.dark-mode .ac2-model-size-how { color: #b8c7e0; }
+        html.dark-mode .ac2-model-load.warn { color: #ffcc80; }
         .ac2-model-table-wrap { overflow-x: auto; margin-bottom: 12px; }
         .ac2-model-table { width: 100%; border-collapse: collapse; font-size: 12px; }
         .ac2-model-table th, .ac2-model-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #eee; vertical-align: middle; }
@@ -2913,6 +2923,102 @@
             return load;
         }
 
+        // ===== DIGESTER SIZE ESTIMATE =====
+        // Same equations and values as the AD model (IBAM2ModelCode.py), so the estimate matches the model's digester:
+        //   VS load = sum(wet feed x TS x VS/TS); dilution water brings the influent to 8% VS (never negative);
+        //   working volume = influent flow x HRT; tank volume = working volume / 0.8; tanks = ceil(tank volume / 10,000 m3).
+        // Feedstock values: model FEEDSTOCKS (ASAE D384.2 Table 19 / Table 1 for manure). Types the model has no values
+        // for yet are left out of the estimate and listed, never filled in.
+        var SIZE_PARAMS = { hrtDays: 30, vsTarget: 0.08, workingFraction: 0.8, maxTankM3: 10000, densityKgM3: 1000 };
+        var SIZE_FEED = {
+            swine:    { TS: 0.09,  VSTS: 45 / 56 },
+            beef:     { TS: 0.672, VSTS: 0.302 },
+            dairy:    { TS: 0.08,  VSTS: 0.66 },
+            chickens: { TS: 0.40,  VSTS: 0.016 / 0.022 },
+            turkeys:  { TS: 0.70,  VSTS: (7.4 + 3.5) / (9.2 + 4.4) },
+            prairie:  { TS: 0.35,  VSTS: 0.95 },
+            rye:      { TS: 0.35,  VSTS: 0.9046 }
+        };
+        // Manure as removed from the farm's storage (model MANURE_FORMS, ASAE D384.2 Table 19)
+        var SIZE_FORMS = {
+            swine:    { liquid: { TS: 0.09 }, lagoon: { TS: 0.022 } },
+            dairy:    { liquid: { TS: 0.08, VSTS: 0.66 }, lagoon: { TS: 0.02, VSTS: 0.52 }, solid: { TS: 0.46, VSTS: 1 - 0.43 } },
+            beef:     { solid: { TS: 0.672, VSTS: 0.302 } },
+            chickens: { solid: { TS: 0.40 } },
+            turkeys:  { solid: { TS: 0.70 } }
+        };
+        function sizeFeedValues(f) {
+            var base = SIZE_FEED[f.type];
+            if (!base) return null;
+            var forms = SIZE_FORMS[f.type] || {}, sf = String(f.storageForm || '').trim().toLowerCase(), key = null;
+            if (sf === 'liquid' || sf === 'solid') {
+                var st = String(f.storage || '');
+                if (sf === 'liquid' && forms.lagoon && st.indexOf('Lagoon') >= 0 &&
+                    !['Pit', 'Slurry', 'Basin', 'Concrete'].some(function(w) { return st.indexOf(w) >= 0; })) key = 'lagoon';
+                else if (forms[sf]) key = sf;
+            }
+            var row = key ? forms[key] : {};
+            return { TS: row.TS != null ? row.TS : base.TS, VSTS: row.VSTS != null ? row.VSTS : base.VSTS };
+        }
+        function digesterSizeEstimate(feeds) {
+            var p = SIZE_PARAMS, wet = 0, vs = 0, used = 0, noData = {}, noAmount = 0;
+            feeds.forEach(function(f) {
+                if (!(f.tons > 0)) { noAmount++; return; }
+                var v = sizeFeedValues(f);
+                if (!v) { noData[f.typeLabel || f.type] = true; return; }
+                var kgDay = f.tons * 907.18474 / 365;   // short tons/yr -> kg/day
+                wet += kgDay; vs += kgDay * v.TS * v.VSTS; used++;
+            });
+            var out = { used: used, noData: Object.keys(noData), noAmount: noAmount };
+            if (!used) return out;
+            var waterKgDay = Math.max(vs / p.vsTarget - wet, 0);
+            var flowM3Day = (wet + waterKgDay) / p.densityKgM3;
+            out.vsKgDay = vs; out.waterM3Day = waterKgDay / p.densityKgM3; out.flowM3Day = flowM3Day;
+            out.workingM3 = flowM3Day * p.hrtDays;
+            out.totalM3 = out.workingM3 / p.workingFraction;
+            out.tanks = Math.max(1, Math.ceil(out.totalM3 / p.maxTankM3));
+            out.tankM3 = out.totalM3 / out.tanks;
+            out.olr = vs / out.workingM3;   // kg VS per m3 of working volume per day
+            return out;
+        }
+        function fmtM3(v) {
+            var gal = v * 264.172;
+            var galText = gal >= 1e6 ? (gal / 1e6).toFixed(2) + ' ' + mapText('ac2-size-million-gal', 'million gal')
+                                     : Math.round(gal).toLocaleString('en-US') + ' gal';
+            return Math.round(v).toLocaleString('en-US') + ' m³ (' + galText + ')';
+        }
+        function sizeEstimateBlock(feeds) {
+            var est = digesterSizeEstimate(feeds), box = mEl('div', 'ac2-model-size');
+            box.appendChild(mEl('div', 'ac2-model-size-title', mapText('ac2-size-title', 'Estimated digester size')));
+            if (!est.used) {
+                box.appendChild(mEl('div', 'ac2-model-load', mapText('ac2-size-none', 'Send feedstocks with known amounts to this digester to estimate its size.')));
+            } else {
+                var tanksText = est.tanks === 1 ? mapText('ac2-size-one-tank', '1 tank')
+                    : est.tanks + ' ' + mapText('ac2-size-tanks-of', 'tanks of') + ' ' + fmtM3(est.tankM3) + ' ' + mapText('ac2-size-each', 'each');
+                box.appendChild(mEl('div', 'ac2-model-size-value', fmtM3(est.totalM3) + ' — ' + tanksText));
+                box.appendChild(mEl('div', 'ac2-model-load',
+                    mapText('ac2-size-working', 'Working volume') + ' ' + Math.round(est.workingM3).toLocaleString('en-US') + ' m³ · ' +
+                    mapText('ac2-size-hrt', 'retention time') + ' ' + SIZE_PARAMS.hrtDays + ' ' + mapText('ac2-size-days', 'days') + ' · ' +
+                    mapText('ac2-size-olr', 'loading') + ' ' + est.olr.toFixed(1) + ' kg VS/m³/' + mapText('ac2-size-day', 'day') + ' · ' +
+                    mapText('ac2-size-water', 'dilution water') + ' ' + Math.round(est.waterM3Day).toLocaleString('en-US') + ' m³/' + mapText('ac2-size-day', 'day')));
+            }
+            if (est.noData.length) box.appendChild(mEl('div', 'ac2-model-load warn',
+                mapText('ac2-size-nodata', 'Not included (no solids data in the model yet)') + ': ' + est.noData.join(', ')));
+            if (est.noAmount) box.appendChild(mEl('div', 'ac2-model-load warn',
+                est.noAmount + ' ' + mapText('ac2-size-noamount', 'assigned feedstock(s) have no amount and are not included')));
+            var how = mEl('details', 'ac2-model-size-how');
+            how.appendChild(mEl('summary', null, mapText('ac2-size-how', 'How this is estimated')));
+            [mapText('ac2-size-eq1', 'VS load (kg/day) = Σ feedstock (kg/day) × total solids × volatile solids share of total solids'),
+             mapText('ac2-size-eq2', 'Dilution water (kg/day) = VS load ÷ 0.08 − feedstock (kg/day), if above zero (influent at 8% VS)'),
+             mapText('ac2-size-eq3', 'Working volume (m³) = (feedstock + dilution water) ÷ 1,000 kg/m³ × 30-day retention time'),
+             mapText('ac2-size-eq4', 'Tank volume (m³) = working volume ÷ 0.8 (20% headspace); tanks = tank volume ÷ 10,000 m³, rounded up'),
+             mapText('ac2-size-eq5', 'Same equations and feedstock values as the AD model (manure: ASAE D384.2).')].forEach(function(t) {
+                how.appendChild(mEl('div', null, t));
+            });
+            box.appendChild(how);
+            return box;
+        }
+
         // The request sent to the model server: one entry per digester that has feedstock
         function buildModelRequest(digs, feeds) {
             var runs = digs.map(function(d) {
@@ -3063,6 +3169,7 @@
                 card.appendChild(mEl('div', 'ac2-model-load' + (over ? ' over' : ''),
                     mapText('ac2-model-assigned', 'Assigned') + ': ' + fmtTons(loads[d.id]) + (cap != null ? ' / ' + fmtTons(cap) : '') +
                     (over ? ' — ' + mapText('ac2-model-over', 'over capacity') : '')));
+                card.appendChild(sizeEstimateBlock(feeds.filter(function(f) { return modelAssign[f.id] === d.id; })));
                 cards.appendChild(card);
             });
             panel.appendChild(cards);
