@@ -12,7 +12,7 @@
     <link rel="stylesheet" href="styles.css?v=20261104f" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" />
-    <script src="translations.js?v=20261207b"></script>
+    <script src="translations.js?v=20261209a"></script>
     <style>
         .calc-container {
             max-width: 820px;
@@ -2958,15 +2958,16 @@
             return { TS: row.TS != null ? row.TS : base.TS, VSTS: row.VSTS != null ? row.VSTS : base.VSTS };
         }
         function digesterSizeEstimate(feeds) {
-            var p = SIZE_PARAMS, wet = 0, vs = 0, used = 0, noData = {}, noAmount = 0;
+            var p = SIZE_PARAMS, wet = 0, vs = 0, used = 0, noData = {}, noAmount = 0, vsByType = {};
             feeds.forEach(function(f) {
                 if (!(f.tons > 0)) { noAmount++; return; }
                 var v = sizeFeedValues(f);
                 if (!v) { noData[f.typeLabel || f.type] = true; return; }
                 var kgDay = f.tons * 907.18474 / 365;   // short tons/yr -> kg/day
                 wet += kgDay; vs += kgDay * v.TS * v.VSTS; used++;
+                vsByType[f.type] = (vsByType[f.type] || 0) + kgDay * v.TS * v.VSTS;
             });
-            var out = { used: used, noData: Object.keys(noData), noAmount: noAmount };
+            var out = { used: used, noData: Object.keys(noData), noAmount: noAmount, vsByType: vsByType };
             if (!used) return out;
             var waterKgDay = Math.max(vs / p.vsTarget - wet, 0);
             var flowM3Day = (wet + waterKgDay) / p.densityKgM3;
@@ -3011,6 +3012,72 @@
              mapText('ac2-size-eq4', 'Tank volume (m³) = working volume ÷ 0.8 (20% headspace); tanks = tank volume ÷ 10,000 m³, rounded up'),
              mapText('ac2-size-eq5', 'Same equations and feedstock values as the AD model (manure: ASAE D384.2).')].forEach(function(t) {
                 how.appendChild(mEl('div', null, t));
+            });
+            box.appendChild(how);
+            return box;
+        }
+
+        // ===== BIOGAS POTENTIAL =====
+        // Methane yield (mL CH4 per g VS added = m3 per tonne VS) from three co-digestion studies in mesophilic CSTRs per
+        // feedstock: Model/CSTR_OLR_HRT_by_Feedstock.xlsx, "Biogas Summary" sheet (low, mean, high). Most studies report
+        // methane only, so biogas = methane / the average CH4 content of the studies that report it (57.1%, 8 studies).
+        // Prairie, rye, beef and turkeys use proxy studies (grass silage, switchgrass, cereal silage, cow manure, chicken manure).
+        var BIOGAS_CH4_FRACTION = 0.571;
+        var BIOGAS_YIELD = {   // mL CH4 / g VS added
+            swine:    { low: 260, mean: 272, high: 283 },
+            prairie:  { low: 125, mean: 248, high: 349 },
+            rye:      { low: 268, mean: 296, high: 349 },
+            beef:     { low: 180, mean: 239, high: 270 },
+            dairy:    { low: 268, mean: 313, high: 400 },
+            chickens: { low: 120, mean: 312, high: 540 },
+            turkeys:  { low: 120, mean: 312, high: 540 }
+        };
+        function biogasPotential(est) {
+            var out = { ch4Low: 0, ch4Mean: 0, ch4High: 0 }, any = false;
+            Object.keys(est.vsByType || {}).forEach(function(t) {
+                var y = BIOGAS_YIELD[t];
+                if (!y) return;
+                var vs = est.vsByType[t];   // kg VS/day x mL/g (= L/kg) / 1000 = m3/day
+                out.ch4Low += vs * y.low / 1000; out.ch4Mean += vs * y.mean / 1000; out.ch4High += vs * y.high / 1000;
+                any = true;
+            });
+            if (!any) return null;
+            out.gasLow = out.ch4Low / BIOGAS_CH4_FRACTION; out.gasMean = out.ch4Mean / BIOGAS_CH4_FRACTION;
+            out.gasHigh = out.ch4High / BIOGAS_CH4_FRACTION;
+            return out;
+        }
+        function fmtGas(v) {
+            return Math.round(v).toLocaleString('en-US') + ' m³/' + mapText('ac2-size-day', 'day') + ' (' +
+                Math.round(v * 35.3147).toLocaleString('en-US') + ' ft³/' + mapText('ac2-size-day', 'day') + ')';
+        }
+        function biogasPotentialBlock(feeds) {
+            var est = digesterSizeEstimate(feeds), box = mEl('div', 'ac2-model-size');
+            box.appendChild(mEl('div', 'ac2-model-size-title', mapText('ac2-gas-title', 'Biogas potential')));
+            var g = est.used ? biogasPotential(est) : null;
+            if (!g) {
+                box.appendChild(mEl('div', 'ac2-model-load', mapText('ac2-gas-none', 'Send feedstocks with known amounts to this digester to estimate its biogas.')));
+            } else {
+                box.appendChild(mEl('div', 'ac2-model-size-value', mapText('ac2-gas-about', 'About') + ' ' + fmtGas(g.gasMean)));
+                box.appendChild(mEl('div', 'ac2-model-load',
+                    mapText('ac2-gas-range', 'Range') + ' ' + Math.round(g.gasLow).toLocaleString('en-US') + '–' +
+                    Math.round(g.gasHigh).toLocaleString('en-US') + ' m³/' + mapText('ac2-size-day', 'day') + ' · ' +
+                    mapText('ac2-gas-methane', 'methane') + ' ' + Math.round(g.ch4Mean).toLocaleString('en-US') + ' m³/' +
+                    mapText('ac2-size-day', 'day') + ' (' + Math.round(g.ch4Low).toLocaleString('en-US') + '–' +
+                    Math.round(g.ch4High).toLocaleString('en-US') + ')'));
+            }
+            var how = mEl('details', 'ac2-model-size-how');
+            how.appendChild(mEl('summary', null, mapText('ac2-gas-how', 'How this is estimated')));
+            [mapText('ac2-gas-eq1', 'Methane (m³/day) = Σ VS load (kg/day) × methane yield (L CH4/kg VS added) ÷ 1,000'),
+             mapText('ac2-gas-eq2', 'Biogas (m³/day) = methane ÷ 0.571 (average methane content of the studies that report it)'),
+             mapText('ac2-gas-eq3', 'Yields: low, average and high of three lab or pilot co-digestion studies in mesophilic stirred-tank (CSTR) digesters per feedstock; proxy studies for prairie grass, cereal rye, beef and turkey manure. Full-scale digesters often yield less.')].forEach(function(t) {
+                how.appendChild(mEl('div', null, t));
+            });
+            var labelOf = {};
+            feeds.forEach(function(f) { labelOf[f.type] = f.typeLabel || f.type; });
+            Object.keys(est.vsByType || {}).forEach(function(t) {
+                var y = BIOGAS_YIELD[t];
+                if (y) how.appendChild(mEl('div', null, labelOf[t] + ': ' + y.low + '–' + y.high + ' (' +
+                    mapText('ac2-gas-avg', 'average') + ' ' + y.mean + ') L CH4/kg VS'));
             });
             box.appendChild(how);
             return box;
@@ -3147,7 +3214,9 @@
                 }
 
                 card.appendChild(mEl('div', 'ac2-model-load', mapText('ac2-model-assigned', 'Assigned') + ': ' + fmtTons(loads[d.id])));
-                card.appendChild(sizeEstimateBlock(feeds.filter(function(f) { return modelAssign[f.id] === d.id; })));
+                var myFeeds = feeds.filter(function(f) { return modelAssign[f.id] === d.id; });
+                card.appendChild(sizeEstimateBlock(myFeeds));
+                card.appendChild(biogasPotentialBlock(myFeeds));
                 cards.appendChild(card);
             });
             panel.appendChild(cards);
@@ -5419,11 +5488,12 @@
                 h += '<h3>Digester Assignments</h3>';
                 digs.forEach(function(d) {
                     var mine = feeds.filter(function(f) { return modelAssign[f.id] === d.id; });
-                    var est = digesterSizeEstimate(mine);
+                    var est = digesterSizeEstimate(mine), gas = est.used ? biogasPotential(est) : null;
                     var pwr = modelPathwayOf(d.id), pwText = pwr.pathway === 'CHP' ? 'electricity (CHP)' : pwr.pathway === 'RNG' ? 'RNG' :
                         'both: ' + Math.round(pwr.share * 100) + '% of biogas to RNG';
                     h += '<p style="margin:6px 0 2px"><b>' + mgEsc(d.name) + '</b> <span class="mg-muted">(' + (d.existing ? 'existing' : 'proposed new') + ', ' + pwText +
-                        (est.totalM3 ? ', estimated size ' + mgEsc(fmtM3(est.totalM3)) + (est.tanks > 1 ? ' in ' + est.tanks + ' tanks' : '') : ', size not estimated') + ')</span></p>';
+                        (est.totalM3 ? ', estimated size ' + mgEsc(fmtM3(est.totalM3)) + (est.tanks > 1 ? ' in ' + est.tanks + ' tanks' : '') : ', size not estimated') +
+                        (gas ? ', biogas about ' + Math.round(gas.gasMean).toLocaleString('en-US') + ' m³/day (' + Math.round(gas.gasLow).toLocaleString('en-US') + '–' + Math.round(gas.gasHigh).toLocaleString('en-US') + ')' : '') + ')</span></p>';
                     h += mine.length ? '<ul>' + mine.map(function(f) { return '<li>' + mgEsc(f.name + ' — ' + (f.tons > 0 ? fmtTons(f.tons) : 'no amount')) + '</li>'; }).join('') + '</ul>'
                         : '<p class="mg-muted" style="margin:0 0 4px 18px">No feedstock assigned.</p>';
                 });
